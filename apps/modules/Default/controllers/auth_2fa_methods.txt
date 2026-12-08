@@ -1,0 +1,241 @@
+	
+	/**
+	 * Display 2FA verification page
+	 */
+	public function verify_2fa() {
+		// Check if there's a pending 2FA login
+		$pending_user_id = $this->session->userdata('pending_2fa_user_id');
+		$pending_time = $this->session->userdata('pending_2fa_time');
+		
+		// Check if session expired (10 minutes)
+		if (!$pending_user_id || !$pending_time || (time() - $pending_time) > 600) {
+			$this->session->unset_userdata('pending_2fa_user_id');
+			$this->session->unset_userdata('pending_2fa_username');
+			$this->session->unset_userdata('pending_2fa_time');
+			$this->session->set_flashdata('error_msg', 'Sesi verifikasi 2FA telah berakhir. Silakan login kembali.');
+			redirect('login');
+		}
+		
+		$this->load->view('verify_2fa');
+	}
+	
+	/**
+	 * Verify 2FA code and complete login
+	 */
+	public function verify_2fa_code() {
+		$this->load->model('M_twofa');
+		$this->load->library('Twofa_lib');
+		
+		// Check pending login
+		$pending_user_id = $this->session->userdata('pending_2fa_user_id');
+		if (!$pending_user_id) {
+			$this->session->set_flashdata('error_msg', 'Sesi tidak valid.');
+			redirect('login');
+		}
+		
+		// Check if locked out
+		if ($this->twofa_lib->is_locked_out()) {
+			$remaining = $this->twofa_lib->get_lockout_time_remaining();
+			$this->session->set_flashdata('error_msg', "Terlalu banyak percobaan gagal. Coba lagi dalam " . ceil($remaining / 60) . " menit.");
+			redirect('Default/Auth/verify_2fa');
+		}
+		
+		$code = trim($this->input->post('code'));
+		$use_backup = $this->input->post('use_backup') == '1';
+		
+		if (empty($code)) {
+			$this->session->set_flashdata('error_msg', 'Kode verifikasi wajib diisi.');
+			redirect('Default/Auth/verify_2fa');
+		}
+		
+		$verified = false;
+		
+		if ($use_backup) {
+			// Verify backup code
+			$verified = $this->M_twofa->verify_backup_code($pending_user_id, $code);
+			if ($verified) {
+				log_activity('2fa_backup_used', 'Backup code digunakan untuk user ID: ' . $pending_user_id, 'Auth');
+			}
+		} else {
+			// Verify TOTP code
+			$secret = $this->M_twofa->get_secret($pending_user_id);
+			if ($secret) {
+				$verified = $this->twofa_lib->verify_code($secret, $code);
+			}
+		}
+		
+		if ($verified) {
+			// Get user data and complete login
+			$this->load->model('M_auth');
+			$username = $this->session->userdata('pending_2fa_username');
+			
+			// Clear pending session
+			$this->session->unset_userdata('pending_2fa_user_id');
+			$this->session->unset_userdata('pending_2fa_username');
+			$this->session->unset_userdata('pending_2fa_time');
+			
+			// Get full user data
+			$this->db->select('admin.*, grup.*');
+			$this->db->from('admin');
+			$this->db->where('admin.id', $pending_user_id);
+			$this->db->join('grup', 'grup.grup_id = admin.grup_id');
+			$data = $this->db->get()->row();
+			
+			if ($data) {
+				$session = [
+					'userdata' => $data,
+					'status' => "Loged in",
+					'id' => $data->id,
+					'username' => $data->username,
+					'status' => $data->status
+				];
+				
+				$this->session->set_userdata($session);
+				$this->M_auth->update($data->id, 3);
+				
+				// Update last login
+				$this->M_auth->update_user($data->id, [
+					'last_login_user' => date('Y-m-d H:i:s')
+				]);
+				
+				log_activity('login_2fa_success', 'Login dengan 2FA berhasil', 'Auth');
+				redirect('Dashboard');
+			}
+		} else {
+			$remaining = $this->twofa_lib->get_remaining_attempts();
+			if ($remaining > 0) {
+				$this->session->set_flashdata('error_msg', "Kode verifikasi salah. Sisa percobaan: " . $remaining);
+			} else {
+				$this->session->set_flashdata('error_msg', "Terlalu banyak percobaan gagal. Akun dikunci sementara.");
+			}
+			log_activity('2fa_failed', 'Verifikasi 2FA gagal untuk user ID: ' . $pending_user_id, 'Auth');
+			redirect('Default/Auth/verify_2fa');
+		}
+	}
+	
+	/**
+	 * Display 2FA setup page
+	 */
+	public function setup_2fa() {
+		// Check if user is logged in
+		if ($this->session->userdata('status') == '') {
+			redirect('Auth');
+		}
+		
+		$this->load->model('M_twofa');
+		$this->load->library('Twofa_lib');
+		
+		$user_id = $this->session->userdata('id');
+		
+		// Check if 2FA is already enabled
+		if ($this->M_twofa->is_2fa_enabled($user_id)) {
+			$this->session->set_flashdata('info_msg', '2FA sudah aktif untuk akun Anda.');
+			redirect('Dashboard');
+		}
+		
+		// Generate new secret
+		$secret = $this->twofa_lib->generate_secret();
+		$username = $this->session->userdata('username');
+		$qr_code_url = $this->twofa_lib->get_qr_code_url($username, $secret);
+		
+		// Store secret temporarily in session
+		$this->session->set_userdata('temp_2fa_secret', $secret);
+		
+		$data = [
+			'secret' => $secret,
+			'qr_code_url' => $qr_code_url,
+			'username' => $username
+		];
+		
+		$this->load->view('setup_2fa', $data);
+	}
+	
+	/**
+	 * Confirm 2FA setup and enable it
+	 */
+	public function confirm_2fa() {
+		// Check if user is logged in
+		if ($this->session->userdata('status') == '') {
+			redirect('Auth');
+		}
+		
+		$this->load->model('M_twofa');
+		$this->load->library('Twofa_lib');
+		
+		$user_id = $this->session->userdata('id');
+		$code = trim($this->input->post('code'));
+		$secret = $this->session->userdata('temp_2fa_secret');
+		
+		if (!$secret) {
+			$this->session->set_flashdata('error_msg', 'Sesi setup tidak valid. Silakan ulangi.');
+			redirect('Default/Auth/setup_2fa');
+		}
+		
+		// Verify the code
+		if ($this->twofa_lib->verify_code($secret, $code)) {
+			// Generate backup codes
+			$backup_codes = $this->twofa_lib->generate_backup_codes();
+			
+			// Enable 2FA
+			$this->M_twofa->enable_2fa($user_id, $secret, $backup_codes);
+			
+			// Clear temp secret
+			$this->session->unset_userdata('temp_2fa_secret');
+			
+			// Store backup codes in session temporarily to display
+			$this->session->set_flashdata('backup_codes', json_encode($backup_codes));
+			$this->session->set_flashdata('success_msg', '2FA berhasil diaktifkan!');
+			
+			log_activity('2fa_enabled', '2FA diaktifkan untuk akun', 'Auth');
+			
+			// Redirect to a page showing backup codes
+			redirect('Default/Auth/show_backup_codes');
+		} else {
+			$this->session->set_flashdata('error_msg', 'Kode verifikasi salah. Silakan coba lagi.');
+			redirect('Default/Auth/setup_2fa');
+		}
+	}
+	
+	/**
+	 * Show backup codes after successful 2FA setup
+	 */
+	public function show_backup_codes() {
+		// Check if user is logged in
+		if ($this->session->userdata('status') == '') {
+			redirect('Auth');
+		}
+		
+		$backup_codes_json = $this->session->flashdata('backup_codes');
+		if (!$backup_codes_json) {
+			redirect('Dashboard');
+		}
+		
+		$data = [
+			'backup_codes' => json_decode($backup_codes_json, true)
+		];
+		
+		$this->load->view('show_backup_codes', $data);
+	}
+	
+	/**
+	 * Disable 2FA for current user
+	 */
+	public function disable_2fa() {
+		// Check if user is logged in
+		if ($this->session->userdata('status') == '') {
+			redirect('Auth');
+		}
+		
+		$this->load->model('M_twofa');
+		
+		$user_id = $this->session->userdata('id');
+		
+		if ($this->M_twofa->disable_2fa($user_id)) {
+			$this->session->set_flashdata('success_msg', '2FA berhasil dinonaktifkan.');
+			log_activity('2fa_disabled', '2FA dinonaktifkan untuk akun', 'Auth');
+		} else {
+			$this->session->set_flashdata('error_msg', 'Gagal menonaktifkan 2FA.');
+		}
+		
+		redirect('Dashboard');
+	}
